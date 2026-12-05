@@ -115,12 +115,8 @@ export function createInitialRunState(
   };
 }
 
-export function signRunToken(state: InternalRunState): string {
-  const withExpiry: InternalRunState = {
-    ...state,
-    expiresAt: Date.now() + TOKEN_TTL_MS,
-  };
-  const payload = Buffer.from(JSON.stringify(withExpiry), 'utf8').toString('base64url');
+export function signHmacPayload(data: unknown): string {
+  const payload = Buffer.from(JSON.stringify(data), 'utf8').toString('base64url');
   const sig = crypto
     .createHmac('sha256', getSigningSecret())
     .update(payload)
@@ -128,7 +124,7 @@ export function signRunToken(state: InternalRunState): string {
   return `${payload}.${sig}`;
 }
 
-export function verifyRunToken(token: string): InternalRunState | null {
+export function verifyHmacPayload(token: string): unknown | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -147,16 +143,29 @@ export function verifyRunToken(token: string): InternalRunState | null {
   if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
 
   try {
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    const parsed = InternalRunStateSchema.safeParse(decoded);
-    if (!parsed.success) return null;
-    if (Date.now() > parsed.data.expiresAt) {
-      return null;
-    }
-    return parsed.data;
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
+}
+
+export function signRunToken(state: InternalRunState): string {
+  const withExpiry: InternalRunState = {
+    ...state,
+    expiresAt: Date.now() + TOKEN_TTL_MS,
+  };
+  return signHmacPayload(withExpiry);
+}
+
+export function verifyRunToken(token: string): InternalRunState | null {
+  const decoded = verifyHmacPayload(token);
+  if (!decoded) return null;
+  const parsed = InternalRunStateSchema.safeParse(decoded);
+  if (!parsed.success) return null;
+  if (Date.now() > parsed.data.expiresAt) {
+    return null;
+  }
+  return parsed.data;
 }
 
 export function toPublicRunState(state: InternalRunState): PublicRunState {

@@ -5,6 +5,15 @@ export interface RunProgress {
   completed: boolean;
 }
 
+export interface EvalSessionRecord {
+  evalSessionId: string;
+  preScore: number;
+  preSubmitted: boolean;
+  postSubmitted: boolean;
+  linkedRunId: string | null;
+  expiresAt: number;
+}
+
 export interface SessionStore {
   acquireLock(runId: string, lockToken: string, ttlMs: number): Promise<boolean>;
   releaseLock(runId: string, lockToken: string): Promise<void>;
@@ -22,6 +31,13 @@ export interface SessionStore {
     response: EvaluateResponse,
     ttlSeconds: number,
   ): Promise<void>;
+  getEvalSession(evalSessionId: string): Promise<EvalSessionRecord | null>;
+  setEvalSession(record: EvalSessionRecord, ttlSeconds: number): Promise<void>;
+  claimRunForEval(
+    runId: string,
+    evalSessionId: string,
+    ttlSeconds: number,
+  ): Promise<boolean>;
 }
 
 export class SessionStoreError extends Error {
@@ -41,6 +57,8 @@ export class InMemorySessionStore implements SessionStore {
   private readonly locks = new Map<string, { token: string; expiresAt: number }>();
   private readonly progress = new Map<string, { turnCount: number; completed: boolean; expiresAt: number }>();
   private readonly idempotency = new Map<string, { response: EvaluateResponse; expiresAt: number }>();
+  private readonly evalSessions = new Map<string, { record: EvalSessionRecord; expiresAt: number }>();
+  private readonly evalRunClaims = new Map<string, { evalSessionId: string; expiresAt: number }>();
 
   async acquireLock(runId: string, lockToken: string, ttlMs: number): Promise<boolean> {
     const now = Date.now();
@@ -113,6 +131,39 @@ export class InMemorySessionStore implements SessionStore {
       response,
       expiresAt: Date.now() + ttlSeconds * 1000,
     });
+  }
+
+  async getEvalSession(evalSessionId: string): Promise<EvalSessionRecord | null> {
+    const entry = this.evalSessions.get(evalSessionId);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.evalSessions.delete(evalSessionId);
+      return null;
+    }
+    return entry.record;
+  }
+
+  async setEvalSession(record: EvalSessionRecord, ttlSeconds: number): Promise<void> {
+    this.evalSessions.set(record.evalSessionId, {
+      record,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+    });
+  }
+
+  async claimRunForEval(
+    runId: string,
+    evalSessionId: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const existing = this.evalRunClaims.get(runId);
+    if (existing && existing.expiresAt > Date.now() && existing.evalSessionId !== evalSessionId) {
+      return false;
+    }
+    this.evalRunClaims.set(runId, {
+      evalSessionId,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+    });
+    return true;
   }
 }
 
@@ -258,6 +309,45 @@ export class UpstashRedisSessionStore implements SessionStore {
       'EX',
       ttlSeconds,
     ]);
+  }
+
+  async getEvalSession(evalSessionId: string): Promise<EvalSessionRecord | null> {
+    const raw = await this.command<string | null>(['GET', `mx:eval:${evalSessionId}`]);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as EvalSessionRecord;
+    } catch {
+      return null;
+    }
+  }
+
+  async setEvalSession(record: EvalSessionRecord, ttlSeconds: number): Promise<void> {
+    await this.command([
+      'SET',
+      `mx:eval:${record.evalSessionId}`,
+      JSON.stringify(record),
+      'EX',
+      ttlSeconds,
+    ]);
+  }
+
+  async claimRunForEval(
+    runId: string,
+    evalSessionId: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const key = `mx:evalrun:${runId}`;
+    const claimed = await this.command<string | null>([
+      'SET',
+      key,
+      evalSessionId,
+      'NX',
+      'EX',
+      ttlSeconds,
+    ]);
+    if (claimed === 'OK') return true;
+    const current = await this.command<string | null>(['GET', key]);
+    return current === evalSessionId;
   }
 }
 

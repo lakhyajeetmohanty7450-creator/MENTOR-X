@@ -67,6 +67,7 @@ export interface SessionEvaluationContext {
 }
 
 export interface LearningEvaluationResult {
+  evalSessionId: string;
   phase: AssessmentPhase;
   score: number;
   totalObjectives: 6;

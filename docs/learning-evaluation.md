@@ -2,63 +2,50 @@
 
 ## 1. Purpose
 
-This document describes the privacy-conscious pre/post learning evaluation implemented in Phase 4 to measure whether learners understand Binary Search better after using MENTOR-X.
+This document describes the trusted, privacy-conscious pre/post learning evaluation implemented in Phase 4 to measure whether learners understand Binary Search better after using MENTOR-X.
 
 ---
 
-## 2. Assessment Design
+## 2. Trusted Evaluation Session Architecture
 
-- **Pre-Assessment** (`[4, 9, 15, 22, 30, 41, 53]`, target `41`): Establishes baseline reasoning before Socratic tutoring.
-- **Post-Assessment** (`[5, 11, 16, 24, 33, 45, 58, 70]`, target `16`): Uses a distinct even-length array and leftward boundary update (`high = mid - 1`) to measure transfer of reasoning rather than memorization of the official exercise (`[3, 8, 12, 17, 23, 31, 38, 42, 56]`, target `31`).
-- **Official Concept Card**: Kept completely immutable and separate.
+To prevent client-side tampering or metric forgery, the complete learning journey is linked and verified server-side:
 
----
-
-## 3. Six Evaluated Learning Objectives
-
-1. **Initial boundaries** (`initial_boundaries`): Zero-based `low = 0` and `high = n - 1`.
-2. **Midpoint calculation** (`mid_calculation`): `mid = floor((low + high) / 2)`.
-3. **Comparison logic** (`comparison_logic`): Half-elimination based on `Array[mid]` vs `target`.
-4. **Boundary updates** (`boundary_updates`): `low = mid + 1` vs `high = mid - 1`.
-5. **Final target index** (`final_index`): Identifying the exact 0-based index of the target.
-6. **Sorted-array rationale** (`sorted_rationale`): Explaining why monotonic ascending order makes half-elimination valid.
-
----
-
-## 4. Scoring Methodology & Metrics Collected
-
-- **Server-side deterministic scoring** in `server/learningEvaluation.ts` via `POST /api/assessment/evaluate`:
-  - `preScore` (`0–6`), `postScore` (`0–6`)
-  - `learningGain = postScore - preScore`
-  - `normalizedGain = (postScore - preScore) / (6 - preScore)` (when `preScore < 6`)
-  - Per-objective boolean breakdown (`objectiveResults`)
-  - Official session context (`hintsUsed`, `misconceptionsDetected`, `misconceptionsCorrected`, `sessionCompleted`)
-  - `completionTimeSeconds` (client-timed, validated `0..3600` seconds on server)
-- **No arbitrary mastery percentages** are invented.
+1. **Pre-Assessment (`POST /api/assessment/evaluate`, `phase: "pre"`)**:
+   - Scored deterministically on the server.
+   - Generates a unique `evalSessionId` and stores `{ evalSessionId, preScore, preSubmitted: true, postSubmitted: false, linkedRunId: null, expiresAt }` in the shared `SessionStore` (Upstash Redis in production, `InMemorySessionStore` in local dev/tests) with a **2-hour TTL**.
+   - Returns an HMAC-SHA256 signed `evaluationToken` to the browser.
+2. **Official Learning Mode Session**:
+   - Remains strictly 3 turns, 2 hints, and 1 Turn-1 neutral clarification with the immutable official Binary Search exercise (`[3, 8, 12, 17, 23, 31, 38, 42, 56]`, target `31`).
+3. **Post-Assessment (`POST /api/assessment/evaluate`, `phase: "post"`)**:
+   - Requires both a valid, unexpired `evaluationToken` and a valid, completed Official `runToken`.
+   - Rejects forged `preScore` or client-supplied session metrics via strict Zod schema (`.strict()`).
+   - Verifies server-side `SessionStore` progress (`runStatus === 'completed'`), claims `runId` atomically (`claimRunForEval`) to prevent cross-session reuse, and prevents duplicate post-assessment submissions.
+   - Derives `hintsUsed`, `misconceptionsDetected`, `misconceptionsCorrected`, and `sessionCompleted` exclusively from the verified `runState`, and computes `learningGain = postScore - storedPreScore`.
 
 ---
 
-## 5. Privacy & Security Approach
+## 3. Assessment Design & Six Learning Objectives
 
-- **No database & no PII**: No names, emails, or student IDs are collected.
-- **No raw answer storage**: Responses are scored in memory and discarded immediately; only non-PII summary counts are returned.
-- **Answer keys stay server-side**: `GET /api/assessment/evaluate` returns only prompts and option labels; `correctOptionId` never leaves the server.
-- **Strict Zod validation**: `EvaluateAssessmentRequestSchema` rejects unknown fields, invalid option IDs, and out-of-range durations.
-
----
-
-## 6. Synthetic Test Cases
-
-Automated tests in `server/learningEvaluation.test.ts` use **synthetic learner cases** (not real student data) to verify:
-- Full 6/6 mastery scoring.
-- Incomplete / missing-step scoring.
-- Pre/post `learningGain` and `normalizedGain` calculation.
-- Rejection of invalid/PII inputs.
-- Absence of `correctOptionId` and official exercise repetition in public questions.
+- **Pre-Assessment** (`[4, 9, 15, 22, 30, 41, 53]`, target `41`) and **Post-Assessment** (`[5, 11, 16, 24, 33, 45, 58, 70]`, target `16`) use distinct arrays and reasoning-oriented distractors to test transfer rather than memorization of the official exercise:
+  1. `initial_boundaries` — Zero-based `low = 0` and `high = n - 1`.
+  2. `mid_calculation` — `mid = floor((low + high) / 2)` on sub-ranges.
+  3. `comparison_logic` — Why half-elimination is valid based on `Array[mid]` vs `target`.
+  4. `boundary_updates` — Updating `low = mid + 1` or `high = mid - 1`.
+  5. `final_index` — Multi-step trace to the final 0-based index.
+  6. `sorted_rationale` — Why monotonic ascending order guarantees correctness.
 
 ---
 
-## 7. Limitations & Real-Learner Evidence Needed
+## 4. Privacy & Data Retention Policy
 
-- **No real-learner data yet**: Automated tests verify scoring logic on synthetic inputs only; they do **not** prove educational efficacy.
-- **Evidence still needed**: To claim real-world learning gains, MENTOR-X must be evaluated with consenting real learners completing both the pre-assessment, the 3-turn Socratic Official session, and the post-assessment, comparing pre-to-post scores and misconception resolution rates across a cohort.
+- **No PII**: No names, emails, or user accounts are collected.
+- **No raw answer storage**: Individual multiple-choice selections are scored in memory and discarded immediately.
+- **Retention**: Only anonymous evaluation session records (`evalSessionId`, `preScore`, `preSubmitted`, `postSubmitted`, `linkedRunId`, `expiresAt`) and run progress are retained in `SessionStore` for **2 hours** (7,200 seconds) for replay/tamper protection, then expire automatically.
+- **Answer keys stay server-side**: `GET /api/assessment/evaluate` strips `correctOptionId`.
+
+---
+
+## 5. Limitations & Evidence Still Needed
+
+- **Multiple-choice scope**: A multiple-choice score measures objective trace reasoning and does **not** by itself prove full conceptual mastery (free-form Socratic explanation in Official Learning Mode complements it).
+- **Synthetic tests only**: Automated tests in `server/learningEvaluation.test.ts` use **synthetic learner cases**; real-world educational efficacy requires testing with consenting real learners across pre-assessment, tutoring, and post-assessment.

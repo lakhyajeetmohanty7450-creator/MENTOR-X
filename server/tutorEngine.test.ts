@@ -685,6 +685,9 @@ describe('MENTOR-X Socratic Tutoring Engine (TC-01 to TC-16)', () => {
       setProgress: async () => undefined,
       getIdempotency: async () => null,
       setIdempotency: async () => undefined,
+      getEvalSession: async () => null,
+      setEvalSession: async () => undefined,
+      claimRunForEval: async () => true,
     };
 
     const res = await handleEvaluate(
@@ -756,6 +759,9 @@ describe('MENTOR-X Socratic Tutoring Engine (TC-01 to TC-16)', () => {
       getIdempotency: (runId, subId) => inner.getIdempotency(runId, subId),
       setIdempotency: (runId, subId, resp, ttl) =>
         inner.setIdempotency(runId, subId, resp, ttl),
+      getEvalSession: (id) => inner.getEvalSession(id),
+      setEvalSession: (rec, ttl) => inner.setEvalSession(rec, ttl),
+      claimRunForEval: (runId, evalId, ttl) => inner.claimRunForEval(runId, evalId, ttl),
     };
 
     const t1 = (await handleEvaluate(

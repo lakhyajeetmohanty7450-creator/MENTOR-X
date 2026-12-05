@@ -1,9 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, sendJson } from '../../server/httpUtils.js';
 import {
-  EvaluateAssessmentRequestSchema,
-  evaluateAssessmentSubmission,
   getPublicAssessmentQuestions,
+  handleAssessmentEvaluate,
 } from '../../server/learningEvaluation.js';
 
 export default async function handler(
@@ -45,16 +44,6 @@ export default async function handler(
     return;
   }
 
-  const parsed = EvaluateAssessmentRequestSchema.safeParse(body);
-  if (!parsed.success) {
-    sendJson(res, 400, {
-      ok: false,
-      error: 'Invalid assessment submission.',
-      code: 'INVALID_REQUEST',
-    });
-    return;
-  }
-
-  const result = evaluateAssessmentSubmission(parsed.data);
-  sendJson(res, 200, { ok: true, evaluation: result });
+  const result = await handleAssessmentEvaluate(body);
+  sendJson(res, result.status, result.body);
 }

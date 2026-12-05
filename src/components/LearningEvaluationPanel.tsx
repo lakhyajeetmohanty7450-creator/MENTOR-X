@@ -10,14 +10,22 @@ import type {
 
 interface LearningEvaluationPanelProps {
   officialRunState: PublicRunState;
+  officialRunToken: string | null;
+  evaluationToken: string | null;
   preResult: LearningEvaluationResult | null;
   postResult: LearningEvaluationResult | null;
-  onSaveResult: (phase: AssessmentPhase, result: LearningEvaluationResult) => void;
+  onSaveResult: (
+    phase: AssessmentPhase,
+    result: LearningEvaluationResult,
+    nextEvalToken: string,
+  ) => void;
   onBackToLearn: () => void;
 }
 
 export function LearningEvaluationPanel({
   officialRunState,
+  officialRunToken,
+  evaluationToken,
   preResult,
   postResult,
   onSaveResult,
@@ -62,12 +70,6 @@ export function LearningEvaluationPanel({
     };
   }, [phase]);
 
-  const misconceptionsDetected = officialRunState.previousMisconceptions.length;
-  const misconceptionsCorrected =
-    officialRunState.runStatus === 'completed' && !officialRunState.solutionRevealed
-      ? misconceptionsDetected
-      : 0;
-
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (submitting) return;
@@ -84,25 +86,21 @@ export function LearningEvaluationPanel({
           phase,
           answers,
           durationSeconds,
-          ...(phase === 'post' && preResult ? { preScore: preResult.score } : {}),
-          sessionContext: {
-            hintsUsed: officialRunState.hintCount,
-            misconceptionsDetected,
-            misconceptionsCorrected,
-            sessionCompleted: officialRunState.runStatus === 'completed',
-          },
+          ...(evaluationToken ? { evaluationToken } : {}),
+          ...(phase === 'post' && officialRunToken ? { runToken: officialRunToken } : {}),
         }),
       });
       const data = (await res.json()) as {
         ok: boolean;
+        evaluationToken?: string;
         evaluation?: LearningEvaluationResult;
         error?: string;
       };
-      if (!res.ok || !data.ok || !data.evaluation) {
+      if (!res.ok || !data.ok || !data.evaluation || !data.evaluationToken) {
         setError(data.error || 'Failed to evaluate assessment.');
         return;
       }
-      onSaveResult(phase, data.evaluation);
+      onSaveResult(phase, data.evaluation, data.evaluationToken);
     } catch {
       setError('Network error while submitting assessment.');
     } finally {

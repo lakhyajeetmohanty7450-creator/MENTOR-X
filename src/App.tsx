@@ -111,6 +111,7 @@ export function App() {
   const [customPendingSubmissionId, setCustomPendingSubmissionId] = useState<string | null>(
     null,
   );
+  const [evaluationToken, setEvaluationToken] = useState<string | null>(null);
   const [preEvalResult, setPreEvalResult] = useState<LearningEvaluationResult | null>(null);
   const [postEvalResult, setPostEvalResult] = useState<LearningEvaluationResult | null>(null);
 
@@ -1007,9 +1008,16 @@ export function App() {
           {activeNav === 'evaluation' && (
             <LearningEvaluationPanel
               officialRunState={runState}
+              officialRunToken={runToken}
+              evaluationToken={evaluationToken}
               preResult={preEvalResult}
               postResult={postEvalResult}
-              onSaveResult={(phase: AssessmentPhase, result: LearningEvaluationResult) => {
+              onSaveResult={(
+                phase: AssessmentPhase,
+                result: LearningEvaluationResult,
+                nextEvalToken: string,
+              ) => {
+                setEvaluationToken(nextEvalToken);
                 if (phase === 'pre') setPreEvalResult(result);
                 else setPostEvalResult(result);
               }}
