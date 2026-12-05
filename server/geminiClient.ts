@@ -130,6 +130,42 @@ export type AIEvaluator = (params: {
   timeoutMs?: number;
 }) => Promise<TutorAIOutput>;
 
+function extractInteractionText(interaction: object): string | undefined {
+  if ('output_text' in interaction && typeof interaction.output_text === 'string') {
+    return interaction.output_text;
+  }
+  if ('steps' in interaction && Array.isArray(interaction.steps)) {
+    const texts: string[] = [];
+    for (const step of interaction.steps) {
+      if (
+        step &&
+        typeof step === 'object' &&
+        'type' in step &&
+        step.type === 'model_output' &&
+        'content' in step &&
+        Array.isArray(step.content)
+      ) {
+        for (const part of step.content) {
+          if (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string') {
+            texts.push(part.text);
+          }
+        }
+      }
+    }
+    if (texts.length > 0) return texts.join('');
+  }
+  if ('outputs' in interaction && Array.isArray(interaction.outputs)) {
+    const texts: string[] = [];
+    for (const out of interaction.outputs) {
+      if (out && typeof out === 'object' && 'text' in out && typeof out.text === 'string') {
+        texts.push(out.text);
+      }
+    }
+    if (texts.length > 0) return texts.join('');
+  }
+  return undefined;
+}
+
 function extractJsonText(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('```')) {
@@ -208,7 +244,7 @@ async function callModelOnce(params: {
     });
 
     const interaction = await Promise.race([apiPromise, timeoutPromise]);
-    const rawText = interaction.output_text;
+    const rawText = extractInteractionText(interaction);
 
     if (!rawText || typeof rawText !== 'string') {
       logGeminiDiagnostic({
