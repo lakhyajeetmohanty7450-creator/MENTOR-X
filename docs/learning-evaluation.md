@@ -19,8 +19,9 @@ To prevent client-side tampering or metric forgery, the complete learning journe
 3. **Post-Assessment (`POST /api/assessment/evaluate`, `phase: "post"`)**:
    - Requires both a valid, unexpired `evaluationToken` and a valid, completed Official `runToken`.
    - Rejects forged `preScore` or client-supplied session metrics via strict Zod schema (`.strict()`).
-   - Verifies server-side `SessionStore` progress (`runStatus === 'completed'`), claims `runId` atomically (`claimRunForEval`) to prevent cross-session reuse, and prevents duplicate post-assessment submissions.
-   - Derives `hintsUsed`, `misconceptionsDetected`, `misconceptionsCorrected`, and `sessionCompleted` exclusively from the verified `runState`, and computes `learningGain = postScore - storedPreScore`.
+   - Verifies server-side `SessionStore` progress (`runStatus === 'completed'`), claims `runId` atomically (`claimRunForEval`), and atomically claims/updates the evaluation session (`claimPostAssessment` via Redis Lua `EVAL`) so concurrent or duplicate post-assessment submissions cannot both succeed.
+   - Derives `hintsUsed`, `misconceptionsDetected`, `completedWithoutSolution`, and `sessionCompleted` exclusively from the verified `runState` (never assuming detected misconceptions were corrected), and computes `learningGain = postScore - storedPreScore`.
+   - `completionTimeSeconds` is **approximate client-reported timing** (bounded `0..3600`s) and is not a trusted server measurement.
 
 ---
 

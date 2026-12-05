@@ -687,6 +687,7 @@ describe('MENTOR-X Socratic Tutoring Engine (TC-01 to TC-16)', () => {
       setIdempotency: async () => undefined,
       getEvalSession: async () => null,
       setEvalSession: async () => undefined,
+      claimPostAssessment: async () => null,
       claimRunForEval: async () => true,
     };
 
@@ -761,6 +762,8 @@ describe('MENTOR-X Socratic Tutoring Engine (TC-01 to TC-16)', () => {
         inner.setIdempotency(runId, subId, resp, ttl),
       getEvalSession: (id) => inner.getEvalSession(id),
       setEvalSession: (rec, ttl) => inner.setEvalSession(rec, ttl),
+      claimPostAssessment: (id, runId, ttl) =>
+        inner.claimPostAssessment(id, runId, ttl),
       claimRunForEval: (runId, evalId, ttl) => inner.claimRunForEval(runId, evalId, ttl),
     };
 

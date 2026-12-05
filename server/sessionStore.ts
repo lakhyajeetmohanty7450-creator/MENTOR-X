@@ -33,6 +33,11 @@ export interface SessionStore {
   ): Promise<void>;
   getEvalSession(evalSessionId: string): Promise<EvalSessionRecord | null>;
   setEvalSession(record: EvalSessionRecord, ttlSeconds: number): Promise<void>;
+  claimPostAssessment(
+    evalSessionId: string,
+    linkedRunId: string,
+    ttlSeconds: number,
+  ): Promise<EvalSessionRecord | null>;
   claimRunForEval(
     runId: string,
     evalSessionId: string,
@@ -150,6 +155,36 @@ export class InMemorySessionStore implements SessionStore {
     });
   }
 
+  async claimPostAssessment(
+    evalSessionId: string,
+    linkedRunId: string,
+    ttlSeconds: number,
+  ): Promise<EvalSessionRecord | null> {
+    const entry = this.evalSessions.get(evalSessionId);
+    const now = Date.now();
+    if (!entry || now > entry.expiresAt || now > entry.record.expiresAt) {
+      this.evalSessions.delete(evalSessionId);
+      return null;
+    }
+    const rec = entry.record;
+    if (!rec.preSubmitted || rec.postSubmitted) {
+      return null;
+    }
+    if (rec.linkedRunId && rec.linkedRunId !== linkedRunId) {
+      return null;
+    }
+    const updated: EvalSessionRecord = {
+      ...rec,
+      postSubmitted: true,
+      linkedRunId,
+    };
+    this.evalSessions.set(evalSessionId, {
+      record: updated,
+      expiresAt: now + ttlSeconds * 1000,
+    });
+    return updated;
+  }
+
   async claimRunForEval(
     runId: string,
     evalSessionId: string,
@@ -173,6 +208,28 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
 else
   return 0
 end
+`.trim();
+
+const CLAIM_EVAL_POST_LUA = `
+local raw = redis.call("get", KEYS[1])
+if not raw then
+  return nil
+end
+local rec = cjson.decode(raw)
+if not rec.preSubmitted or rec.postSubmitted then
+  return nil
+end
+if tonumber(rec.expiresAt) <= tonumber(ARGV[2]) then
+  return nil
+end
+if rec.linkedRunId ~= cjson.null and rec.linkedRunId ~= nil and rec.linkedRunId ~= ARGV[1] then
+  return nil
+end
+rec.postSubmitted = true
+rec.linkedRunId = ARGV[1]
+local encoded = cjson.encode(rec)
+redis.call("set", KEYS[1], encoded, "EX", tonumber(ARGV[3]))
+return encoded
 `.trim();
 
 export class UpstashRedisSessionStore implements SessionStore {
@@ -329,6 +386,28 @@ export class UpstashRedisSessionStore implements SessionStore {
       'EX',
       ttlSeconds,
     ]);
+  }
+
+  async claimPostAssessment(
+    evalSessionId: string,
+    linkedRunId: string,
+    ttlSeconds: number,
+  ): Promise<EvalSessionRecord | null> {
+    const raw = await this.command<string | null>([
+      'EVAL',
+      CLAIM_EVAL_POST_LUA,
+      1,
+      `mx:eval:${evalSessionId}`,
+      linkedRunId,
+      Date.now(),
+      ttlSeconds,
+    ]);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as EvalSessionRecord;
+    } catch {
+      return null;
+    }
   }
 
   async claimRunForEval(

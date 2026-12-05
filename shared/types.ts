@@ -62,7 +62,7 @@ export interface AssessmentSubmission {
 export interface SessionEvaluationContext {
   hintsUsed: number;
   misconceptionsDetected: number;
-  misconceptionsCorrected: number;
+  completedWithoutSolution: boolean;
   sessionCompleted: boolean;
 }
 
@@ -80,7 +80,7 @@ export interface LearningEvaluationResult {
   normalizedGain?: number | null;
   hintsUsed: number;
   misconceptionsDetected: number;
-  misconceptionsCorrected: number;
+  completedWithoutSolution: boolean;
   sessionCompleted: boolean;
   completionTimeSeconds: number | null;
   privacyNotice: string;

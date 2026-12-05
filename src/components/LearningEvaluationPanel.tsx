@@ -308,7 +308,7 @@ export function LearningEvaluationPanel({
               </h2>
               {activeResult.completionTimeSeconds !== null && (
                 <span className="font-mono text-[11px] text-[#4b5169]">
-                  Completed in {activeResult.completionTimeSeconds}s
+                  Client-reported duration: ~{activeResult.completionTimeSeconds}s (approximate)
                 </span>
               )}
             </div>

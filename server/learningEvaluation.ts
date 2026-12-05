@@ -381,7 +381,7 @@ export async function handleAssessmentEvaluate(
             normalizedGain: null,
             hintsUsed: 0,
             misconceptionsDetected: 0,
-            misconceptionsCorrected: 0,
+            completedWithoutSolution: false,
             sessionCompleted: false,
             completionTimeSeconds,
             privacyNotice:
@@ -516,8 +516,24 @@ export async function handleAssessmentEvaluate(
       };
     }
 
+    const claimedEval = await store.claimPostAssessment(
+      storedEval.evalSessionId,
+      verifiedRun.runId,
+      TOKEN_TTL_SECONDS,
+    );
+    if (!claimedEval) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'Post-assessment has already been submitted or claimed for this evaluation session.',
+          code: 'DUPLICATE_ASSESSMENT',
+        },
+      };
+    }
+
     const scored = scoreAnswers('post', answers);
-    const preScore = storedEval.preScore;
+    const preScore = claimedEval.preScore;
     const learningGain = scored.score - preScore;
     const normalizedGain =
       preScore < 6
@@ -527,17 +543,9 @@ export async function handleAssessmentEvaluate(
     // Derive tutoring metrics strictly from verified server-side runState
     const hintsUsed = verifiedRun.hintCount;
     const misconceptionsDetected = verifiedRun.previousMisconceptions.length;
-    const misconceptionsCorrected = !verifiedRun.solutionRevealed
-      ? misconceptionsDetected
-      : 0;
+    const completedWithoutSolution = !verifiedRun.solutionRevealed;
 
-    const updatedRecord: EvalSessionRecord = {
-      ...storedEval,
-      postSubmitted: true,
-      linkedRunId: verifiedRun.runId,
-    };
-    await store.setEvalSession(updatedRecord, TOKEN_TTL_SECONDS);
-    const updatedToken = signHmacPayload(updatedRecord);
+    const updatedToken = signHmacPayload(claimedEval);
 
     return {
       status: 200,
@@ -545,7 +553,7 @@ export async function handleAssessmentEvaluate(
         ok: true,
         evaluationToken: updatedToken,
         evaluation: {
-          evalSessionId: storedEval.evalSessionId,
+          evalSessionId: claimedEval.evalSessionId,
           phase: 'post',
           score: scored.score,
           totalObjectives: 6,
@@ -558,7 +566,7 @@ export async function handleAssessmentEvaluate(
           normalizedGain,
           hintsUsed,
           misconceptionsDetected,
-          misconceptionsCorrected,
+          completedWithoutSolution,
           sessionCompleted: true,
           completionTimeSeconds,
           privacyNotice:

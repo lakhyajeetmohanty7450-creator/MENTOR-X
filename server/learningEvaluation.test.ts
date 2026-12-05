@@ -6,7 +6,10 @@ import {
   getPublicAssessmentQuestions,
   handleAssessmentEvaluate,
 } from './learningEvaluation.js';
-import { InMemorySessionStore } from './sessionStore.js';
+import {
+  InMemorySessionStore,
+  UpstashRedisSessionStore,
+} from './sessionStore.js';
 import { handleEvaluate } from './tutorEngine.js';
 
 function makeTutorAI(overrides: Partial<TutorAIOutput>): AIEvaluator {
@@ -213,7 +216,7 @@ describe('Phase 4 Trusted Learning Evaluation (Synthetic Learner Cases)', () => 
     expect(post.body.evaluation.normalizedGain).toBe(1);
     expect(post.body.evaluation.hintsUsed).toBe(1);
     expect(post.body.evaluation.misconceptionsDetected).toBe(1);
-    expect(post.body.evaluation.misconceptionsCorrected).toBe(1);
+    expect(post.body.evaluation.completedWithoutSolution).toBe(true);
     expect(post.body.evaluation.sessionCompleted).toBe(true);
     expect(post.body.evaluation.completionTimeSeconds).toBe(42);
   });
@@ -346,6 +349,88 @@ describe('Phase 4 Trusted Learning Evaluation (Synthetic Learner Cases)', () => 
       expect('correctOptionId' in q).toBe(false);
       expect(q.prompt).not.toContain(OFFICIAL_ARRAY.join(', '));
       expect(q.prompt).not.toContain(`target = ${OFFICIAL_TARGET}`);
+    }
+  });
+
+  it('prevents concurrent simultaneous post-assessment requests from both succeeding', async () => {
+    const store = new InMemorySessionStore();
+
+    const pre = await handleAssessmentEvaluate(
+      { phase: 'pre', answers: { initial_boundaries: 'a' } },
+      store,
+    );
+    if (!pre.body.ok) throw new Error('Expected pre ok');
+
+    const completedRun = (await handleEvaluate(
+      {
+        mode: 'official',
+        runToken: null,
+        submissionId: 'conc-post-run',
+        learnerMessage: 'Full trace',
+      },
+      makeTutorAI({ classification: 'correct' }),
+      store,
+    )).body as EvaluateResponse;
+
+    const [resA, resB] = await Promise.all([
+      handleAssessmentEvaluate(
+        {
+          phase: 'post',
+          answers: { initial_boundaries: 'b' },
+          evaluationToken: pre.body.evaluationToken,
+          runToken: completedRun.runToken,
+        },
+        store,
+      ),
+      handleAssessmentEvaluate(
+        {
+          phase: 'post',
+          answers: { initial_boundaries: 'b' },
+          evaluationToken: pre.body.evaluationToken,
+          runToken: completedRun.runToken,
+        },
+        store,
+      ),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+  });
+
+  it('UpstashRedisSessionStore.claimPostAssessment executes atomic Lua EVAL with 2-hour TTL', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: unknown[] = [];
+    globalThis.fetch = (async (_url, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({
+          result: JSON.stringify({
+            evalSessionId: 'eval_1',
+            preScore: 3,
+            preSubmitted: true,
+            postSubmitted: true,
+            linkedRunId: 'run_1',
+            expiresAt: Date.now() + 7200_000,
+          }),
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    try {
+      const store = new UpstashRedisSessionStore('https://example.upstash.io', 'test-token');
+      const updated = await store.claimPostAssessment('eval_1', 'run_1', 7200);
+      expect(updated?.postSubmitted).toBe(true);
+      expect(calls).toHaveLength(1);
+      const cmd = calls[0] as unknown[];
+      expect(cmd[0]).toBe('EVAL');
+      expect(String(cmd[1])).toContain('rec.postSubmitted = true');
+      expect(cmd[2]).toBe(1);
+      expect(cmd[3]).toBe('mx:eval:eval_1');
+      expect(cmd[4]).toBe('run_1');
+      expect(cmd[6]).toBe(7200);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });
