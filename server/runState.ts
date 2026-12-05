@@ -44,7 +44,7 @@ const InternalRunStateSchema = z.object({
   conversationHistory: z.array(ConversationTurnSchema),
   previousMisconceptions: z.array(z.string()),
   lastProcessedSubmissionId: z.string().nullable(),
-  expiresAt: z.number().int().optional(),
+  expiresAt: z.number().int().positive(),
 });
 
 export interface InternalRunState {
@@ -61,23 +61,11 @@ export interface InternalRunState {
   conversationHistory: ConversationTurn[];
   previousMisconceptions: string[];
   lastProcessedSubmissionId: string | null;
-  expiresAt?: number;
+  expiresAt: number;
 }
 
-const TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
-const highestTurnByRunId = new Map<string, { turnCount: number; completed: boolean }>();
-
-export function recordRunProgress(
-  runId: string,
-  turnCount: number,
-  completed: boolean,
-): void {
-  if (highestTurnByRunId.size > 500) {
-    const firstKey = highestTurnByRunId.keys().next().value;
-    if (firstKey) highestTurnByRunId.delete(firstKey);
-  }
-  highestTurnByRunId.set(runId, { turnCount, completed });
-}
+export const TOKEN_TTL_SECONDS = 2 * 60 * 60; // 2 hours
+const TOKEN_TTL_MS = TOKEN_TTL_SECONDS * 1000;
 
 function getSigningSecret(): string {
   const configured = process.env.RUN_STATE_SECRET?.trim() || process.env.GEMINI_API_KEY?.trim();
@@ -144,13 +132,8 @@ export function verifyRunToken(token: string): InternalRunState | null {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     const parsed = InternalRunStateSchema.safeParse(decoded);
     if (!parsed.success) return null;
-    if (parsed.data.expiresAt && Date.now() > parsed.data.expiresAt) {
+    if (Date.now() > parsed.data.expiresAt) {
       return null;
-    }
-    const progress = highestTurnByRunId.get(parsed.data.runId);
-    if (progress) {
-      if (parsed.data.turnCount < progress.turnCount) return null;
-      if (progress.completed && parsed.data.runStatus !== 'completed') return null;
     }
     return parsed.data;
   } catch {

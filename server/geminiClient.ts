@@ -22,9 +22,9 @@ export const TutorAIOutputSchema = z.object({
     final_index: StepEvalEnum,
     inspection_count: StepEvalEnum,
   }),
-  misconception: z.string().min(1),
+  misconception: z.string().trim().min(1),
   response_type: z.enum(['hint', 'clarification', 'redirect', 'solution', 'summary']),
-  tutor_message: z.string().min(1),
+  tutor_message: z.string().trim().min(1),
   understanding_label: z
     .enum(['Demonstrated Understanding', 'Developing', 'Getting Started'])
     .nullable(),

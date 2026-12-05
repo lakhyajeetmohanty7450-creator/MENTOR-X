@@ -39,7 +39,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const payload = body as Record<string, unknown>;
   try {
-    const result = handleSolutionReveal({
+    const result = await handleSolutionReveal({
       runToken: typeof payload.runToken === 'string' ? payload.runToken : null,
       submissionId: typeof payload.submissionId === 'string' ? payload.submissionId : '',
     });

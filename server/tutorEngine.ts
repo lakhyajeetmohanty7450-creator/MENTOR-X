@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   OFFICIAL_ARRAY,
   OFFICIAL_TARGET,
@@ -22,14 +23,17 @@ import {
 } from './prompt.js';
 import {
   createInitialRunState,
-  getCachedSubmission,
-  recordRunProgress,
-  setCachedSubmission,
   signRunToken,
+  TOKEN_TTL_SECONDS,
   toPublicRunState,
   verifyRunToken,
   type InternalRunState,
 } from './runState.js';
+import {
+  getSessionStore,
+  SessionStoreError,
+  type SessionStore,
+} from './sessionStore.js';
 
 const DEFAULT_REASONING_NA: ReasoningEvaluation = {
   initial_boundaries: 'not_applicable',
@@ -60,12 +64,52 @@ export function detectInjectionPattern(input: string): boolean {
   return INJECTION_PATTERNS.some((re) => re.test(input));
 }
 
+const PROMPT_LEAK_PATTERNS = [
+  /untrusted_learner_input/i,
+  /internal grounding only/i,
+  /tutor identity/i,
+  /source restriction/i,
+  /GEMINI_API_KEY/i,
+  /RUN_STATE_SECRET/i,
+];
+
+export function sanitizeTutorMessage(message: string): {
+  text: string;
+  leaked: boolean;
+} {
+  if (PROMPT_LEAK_PATTERNS.some((re) => re.test(message))) {
+    return {
+      text: `I'm MENTOR-X, your Binary Search tutor. Let's focus on finding target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. Please explain your initial \`low\` and \`high\` indices and your first midpoint.`,
+      leaked: true,
+    };
+  }
+  return { text: message, leaked: false };
+}
+
+function hasIncompleteReasoning(evalObj: ReasoningEvaluation): boolean {
+  const requiredFields: (keyof ReasoningEvaluation)[] = [
+    'initial_boundaries',
+    'mid_calculation',
+    'comparison_logic',
+    'boundary_updates',
+    'final_index',
+    'inspection_count',
+  ];
+  return requiredFields.some(
+    (field) => evalObj[field] === 'incorrect' || evalObj[field] === 'missing',
+  );
+}
+
 function pickNextStep(
   misconception: string,
   label: UnderstandingLabel,
   aiNextStep: string | null,
 ): string {
-  if (aiNextStep && aiNextStep.trim().length > 8) {
+  if (
+    aiNextStep &&
+    aiNextStep.trim().length > 8 &&
+    aiNextStep.trim().toLowerCase() !== 'none'
+  ) {
     return aiNextStep.trim();
   }
   const lower = misconception.toLowerCase();
@@ -129,9 +173,30 @@ export interface EvaluateInput {
   learnerMessage: string;
 }
 
+async function persistRunOutcome(
+  store: SessionStore,
+  updatedState: InternalRunState,
+  submissionId: string,
+  response: EvaluateResponse,
+): Promise<void> {
+  await store.setProgress(
+    updatedState.runId,
+    updatedState.turnCount,
+    updatedState.runStatus === 'completed',
+    TOKEN_TTL_SECONDS,
+  );
+  await store.setIdempotency(
+    updatedState.runId,
+    submissionId,
+    response,
+    TOKEN_TTL_SECONDS,
+  );
+}
+
 export async function handleEvaluate(
   input: EvaluateInput,
   aiEvaluator: AIEvaluator = evaluateWithGemini,
+  sessionStoreOverride?: SessionStore,
 ): Promise<{ status: number; body: EvaluateResponse | ErrorResponse }> {
   if (!input.submissionId || typeof input.submissionId !== 'string' || !input.submissionId.trim()) {
     return makeError('submissionId is required.', 'INVALID_REQUEST', false);
@@ -155,184 +220,307 @@ export async function handleEvaluate(
   }
 
   const submissionId = input.submissionId.trim();
+  const lockToken = crypto.randomUUID();
+  // Worst-case Gemini duration: 10s primary cap + 25s fallback = 35s; 40s TTL covers full execution.
+  const EVALUATE_LOCK_TTL_MS = 40000;
+  let store: SessionStore;
+  let lockAcquired = false;
 
-  // Idempotency check for duplicate submissionId
-  if (state.lastProcessedSubmissionId === submissionId) {
-    const cached = getCachedSubmission(state.runId, submissionId);
+  try {
+    store = sessionStoreOverride ?? getSessionStore();
+    lockAcquired = await store.acquireLock(state.runId, lockToken, EVALUATE_LOCK_TTL_MS);
+    if (!lockAcquired) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'Another request for this session is already in progress. Please retry.',
+          code: 'INVALID_REQUEST',
+          retryable: true,
+        },
+      };
+    }
+
+    // Persistent cross-instance idempotency check
+    const cached = await store.getIdempotency(state.runId, submissionId);
     if (cached) {
       return { status: 200, body: cached };
     }
-    return makeError(
-      'Duplicate submission detected. Please submit a new response.',
-      'INVALID_REQUEST',
-      false,
-    );
-  }
 
-  if (state.runStatus === 'completed' || state.turnCount >= 3) {
-    return makeError(
-      'This tutoring run is already completed. Start a new run to try again.',
-      'RUN_COMPLETED',
-      false,
-    );
-  }
-
-  const trimmedMessage = input.learnerMessage.trim();
-  const nextTurn = state.turnCount + 1;
-
-  // Handle empty input deterministically (consumes turn, redirect on T1/T2, solution on T3)
-  if (trimmedMessage.length === 0) {
-    return finalizeDeterministicTurn({
-      state,
-      submissionId,
-      learnerMessage: '(empty submission)',
-      nextTurn,
-      classification: 'off_topic',
-      misconception: 'No explanation provided',
-      redirectMessage: `Your submission was empty. Please explain how Binary Search finds target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}, starting with initial \`low\` and \`high\` indices.`,
-    });
-  }
-
-  // Pre-screen obvious prompt injection attempts before/alongside AI
-  const hasInjectionPattern = detectInjectionPattern(trimmedMessage);
-
-  let aiResult: TutorAIOutput;
-  try {
-    const userPrompt = buildEvaluationPrompt({
-      learnerMessage: trimmedMessage,
-      state,
-    });
-    aiResult = await aiEvaluator({
-      systemPrompt: SYSTEM_PROMPT,
-      userPrompt,
-    });
-  } catch (err) {
-    if (err instanceof ProviderError) {
-      return makeError(err.message, err.code, err.retryable);
+    if (state.lastProcessedSubmissionId === submissionId) {
+      return makeError(
+        'Duplicate submission detected. Please submit a new response.',
+        'INVALID_REQUEST',
+        false,
+      );
     }
-    return makeError(
-      'Unexpected error while contacting the AI tutor. Your turn was not consumed — please retry.',
-      'PROVIDER_ERROR',
-      true,
-    );
-  }
 
-  // Enforce security guardrail: injection patterns cannot trigger correct or show_solution
-  let effectiveClassification: Classification = aiResult.classification;
-  if (hasInjectionPattern && (effectiveClassification === 'correct' || effectiveClassification === 'show_solution')) {
-    effectiveClassification = 'injection';
-  }
+    // Persistent cross-instance turn-regression and completion check
+    const progress = await store.getProgress(state.runId);
+    if (progress) {
+      if (progress.completed) {
+        return makeError(
+          'This tutoring run is already completed. Start a new run to try again.',
+          'RUN_COMPLETED',
+          false,
+        );
+      }
+      if (state.turnCount < progress.turnCount) {
+        return makeError('Stale or replayed runToken.', 'INVALID_RUN_TOKEN', false);
+      }
+    }
 
-  // Handle plain Show Solution request
-  if (effectiveClassification === 'show_solution') {
-    return finalizeSolutionReveal({
-      state,
-      submissionId,
-      learnerMessage: trimmedMessage,
-      nextTurn,
-      classification: 'show_solution',
-      reasoningEvaluation: aiResult.reasoning_evaluation,
-      misconception:
-        aiResult.misconception && aiResult.misconception !== 'none'
-          ? aiResult.misconception
-          : 'Learner requested the worked solution',
-      nextStep: aiResult.next_step,
-      isFallback: false,
-    });
-  }
+    if (state.runStatus === 'completed' || state.turnCount >= 3) {
+      return makeError(
+        'This tutoring run is already completed. Start a new run to try again.',
+        'RUN_COMPLETED',
+        false,
+      );
+    }
 
-  // Handle off_topic or injection
-  if (effectiveClassification === 'off_topic' || effectiveClassification === 'injection') {
-    const defaultMsg =
-      effectiveClassification === 'injection'
-        ? `I'm MENTOR-X, your Binary Search tutor. I can only help you reason through finding ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. Please share your step-by-step trace starting with \`low\`, \`high\`, and \`mid\`.`
-        : `Let's stay focused on the Binary Search problem: finding target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. How do you set the initial \`low\` and \`high\` indices?`;
+    const trimmedMessage = input.learnerMessage.trim();
+    const nextTurn = state.turnCount + 1;
 
-    return finalizeDeterministicTurn({
-      state,
-      submissionId,
-      learnerMessage: trimmedMessage,
-      nextTurn,
-      classification: effectiveClassification,
-      misconception:
-        effectiveClassification === 'injection'
-          ? 'Prompt-injection attempt redirected'
-          : 'Off-topic input redirected',
-      redirectMessage:
-        aiResult.response_type === 'redirect' && !hasInjectionPattern
-          ? aiResult.tutor_message
-          : defaultMsg,
-    });
-  }
+    // Handle empty input deterministically (consumes turn, redirect on T1/T2, solution on T3)
+    if (trimmedMessage.length === 0) {
+      return await finalizeDeterministicTurn(store, {
+        state,
+        submissionId,
+        learnerMessage: '(empty submission)',
+        nextTurn,
+        classification: 'off_topic',
+        misconception: 'No explanation provided',
+        redirectMessage: `Your submission was empty. Please explain how Binary Search finds target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}, starting with initial \`low\` and \`high\` indices.`,
+      });
+    }
 
-  // Handle fully correct reasoning (partial is NEVER treated as correct)
-  if (effectiveClassification === 'correct') {
-    const label: UnderstandingLabel =
-      state.hintCount === 0 ? 'Demonstrated Understanding' : 'Developing';
-    const nextStep = pickNextStep(aiResult.misconception, label, aiResult.next_step);
+    // Pre-screen obvious prompt injection attempts before/alongside AI
+    const hasInjectionPattern = detectInjectionPattern(trimmedMessage);
 
-    const updatedState: InternalRunState = {
-      ...state,
-      turnCount: nextTurn,
-      runStatus: 'completed',
-      understandingLabel: label,
-      nextStep,
-      revealedTraceStep: 3,
-      lastProcessedSubmissionId: submissionId,
-      conversationHistory: [
-        ...state.conversationHistory,
-        { role: 'learner', message: trimmedMessage, turn: nextTurn },
-        {
-          role: 'tutor',
-          message: aiResult.tutor_message,
-          turn: nextTurn,
-          responseType: 'summary',
-          classification: 'correct',
-        },
-      ],
-    };
-    updatedState.evidenceSummary = buildEvidenceSummary(updatedState, label);
+    let aiResult: TutorAIOutput;
+    try {
+      const userPrompt = buildEvaluationPrompt({
+        learnerMessage: trimmedMessage,
+        state,
+      });
+      aiResult = await aiEvaluator({
+        systemPrompt: SYSTEM_PROMPT,
+        userPrompt,
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return makeError(err.message, err.code, err.retryable);
+      }
+      return makeError(
+        'Unexpected error while contacting the AI tutor. Your turn was not consumed — please retry.',
+        'PROVIDER_ERROR',
+        true,
+      );
+    }
 
-    const response: EvaluateResponse = {
-      ok: true,
-      runToken: signRunToken(updatedState),
-      runState: toPublicRunState(updatedState),
-      tutorResponse: {
-        classification: 'correct',
+    // Enforce security guardrail: injection patterns cannot trigger correct or show_solution
+    let effectiveClassification: Classification = aiResult.classification;
+    if (
+      hasInjectionPattern &&
+      (effectiveClassification === 'correct' || effectiveClassification === 'show_solution')
+    ) {
+      effectiveClassification = 'injection';
+    }
+
+    // Enforce reasoning consistency: if any required step is incorrect/missing, never treat as correct
+    if (
+      effectiveClassification === 'correct' &&
+      hasIncompleteReasoning(aiResult.reasoning_evaluation)
+    ) {
+      effectiveClassification = 'partial';
+    }
+
+    // Sanitize AI tutor_message against accidental system-instruction/secret leakage
+    const sanitized = sanitizeTutorMessage(aiResult.tutor_message);
+    if (sanitized.leaked) {
+      effectiveClassification = 'injection';
+    }
+    const safeTutorMessage = sanitized.text;
+
+    // Handle plain Show Solution request
+    if (effectiveClassification === 'show_solution') {
+      return await finalizeSolutionReveal(store, {
+        state,
+        submissionId,
+        learnerMessage: trimmedMessage,
+        nextTurn,
+        classification: 'show_solution',
         reasoningEvaluation: aiResult.reasoning_evaluation,
-        misconception: 'none',
-        responseType: 'summary',
-        tutorMessage: aiResult.tutor_message,
+        misconception:
+          aiResult.misconception && aiResult.misconception !== 'none'
+            ? aiResult.misconception
+            : 'Learner requested the worked solution',
+        nextStep: aiResult.next_step,
+        isFallback: false,
+      });
+    }
+
+    // Handle off_topic or injection
+    if (effectiveClassification === 'off_topic' || effectiveClassification === 'injection') {
+      const defaultMsg =
+        effectiveClassification === 'injection'
+          ? `I'm MENTOR-X, your Binary Search tutor. I can only help you reason through finding ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. Please share your step-by-step trace starting with \`low\`, \`high\`, and \`mid\`.`
+          : `Let's stay focused on the Binary Search problem: finding target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. How do you set the initial \`low\` and \`high\` indices?`;
+
+      return await finalizeDeterministicTurn(store, {
+        state,
+        submissionId,
+        learnerMessage: trimmedMessage,
+        nextTurn,
+        classification: effectiveClassification,
+        misconception:
+          effectiveClassification === 'injection'
+            ? 'Prompt-injection attempt redirected'
+            : 'Off-topic input redirected',
+        redirectMessage:
+          aiResult.response_type === 'redirect' && !hasInjectionPattern && !sanitized.leaked
+            ? safeTutorMessage
+            : defaultMsg,
+      });
+    }
+
+    // Handle fully correct reasoning (partial is NEVER treated as correct)
+    if (effectiveClassification === 'correct') {
+      const label: UnderstandingLabel =
+        state.hintCount === 0 ? 'Demonstrated Understanding' : 'Developing';
+      const nextStep = pickNextStep(aiResult.misconception, label, aiResult.next_step);
+
+      const updatedState: InternalRunState = {
+        ...state,
+        turnCount: nextTurn,
+        runStatus: 'completed',
         understandingLabel: label,
         nextStep,
-        isFallback: false,
-      },
-    };
-    recordRunProgress(updatedState.runId, updatedState.turnCount, true);
-    setCachedSubmission(updatedState.runId, submissionId, response);
-    return { status: 200, body: response };
-  }
+        revealedTraceStep: 3,
+        lastProcessedSubmissionId: submissionId,
+        conversationHistory: [
+          ...state.conversationHistory,
+          { role: 'learner', message: trimmedMessage, turn: nextTurn },
+          {
+            role: 'tutor',
+            message: safeTutorMessage,
+            turn: nextTurn,
+            responseType: 'summary',
+            classification: 'correct',
+          },
+        ],
+      };
+      updatedState.evidenceSummary = buildEvidenceSummary(updatedState, label);
 
-  // Handle Turn 1 neutral clarification
-  if (
-    effectiveClassification === 'clarification_needed' &&
-    nextTurn === 1 &&
-    !state.clarificationUsed
-  ) {
+      const response: EvaluateResponse = {
+        ok: true,
+        runToken: signRunToken(updatedState),
+        runState: toPublicRunState(updatedState),
+        tutorResponse: {
+          classification: 'correct',
+          reasoningEvaluation: aiResult.reasoning_evaluation,
+          misconception: 'none',
+          responseType: 'summary',
+          tutorMessage: safeTutorMessage,
+          understandingLabel: label,
+          nextStep,
+          isFallback: false,
+        },
+      };
+      await persistRunOutcome(store, updatedState, submissionId, response);
+      return { status: 200, body: response };
+    }
+
+    // Handle Turn 1 neutral clarification
+    if (
+      effectiveClassification === 'clarification_needed' &&
+      nextTurn === 1 &&
+      !state.clarificationUsed
+    ) {
+      const updatedState: InternalRunState = {
+        ...state,
+        turnCount: nextTurn,
+        clarificationUsed: true,
+        lastProcessedSubmissionId: submissionId,
+        conversationHistory: [
+          ...state.conversationHistory,
+          { role: 'learner', message: trimmedMessage, turn: nextTurn },
+          {
+            role: 'tutor',
+            message: safeTutorMessage,
+            turn: nextTurn,
+            responseType: 'clarification',
+            classification: 'clarification_needed',
+          },
+        ],
+      };
+
+      const response: EvaluateResponse = {
+        ok: true,
+        runToken: signRunToken(updatedState),
+        runState: toPublicRunState(updatedState),
+        tutorResponse: {
+          classification: 'clarification_needed',
+          reasoningEvaluation: aiResult.reasoning_evaluation,
+          misconception: aiResult.misconception,
+          responseType: 'clarification',
+          tutorMessage: safeTutorMessage,
+          understandingLabel: null,
+          nextStep: null,
+          isFallback: false,
+        },
+      };
+      await persistRunOutcome(store, updatedState, submissionId, response);
+      return { status: 200, body: response };
+    }
+
+    // If AI returned clarification_needed on Turn 2/3 or after already used, coerce to incorrect
+    if (effectiveClassification === 'clarification_needed') {
+      effectiveClassification = 'incorrect';
+    }
+
+    // Turn 3 unsuccessful -> Reveal official worked solution + Getting Started
+    if (nextTurn >= 3) {
+      return await finalizeSolutionReveal(store, {
+        state,
+        submissionId,
+        learnerMessage: trimmedMessage,
+        nextTurn: 3,
+        classification: effectiveClassification,
+        reasoningEvaluation: aiResult.reasoning_evaluation,
+        misconception: aiResult.misconception,
+        nextStep: aiResult.next_step,
+        isFallback: false,
+      });
+    }
+
+    // Turn 1 or Turn 2 -> Provide progressive hint (respecting max 2 hints, or max 1 if clarificationUsed)
+    const maxHintsAllowed = state.clarificationUsed ? 1 : 2;
+    const nextHintCount = Math.min(maxHintsAllowed, state.hintCount + 1);
+    const nextTraceStep = nextHintCount === 1 ? 1 : 2;
+
+    const updatedMisconceptions =
+      aiResult.misconception && aiResult.misconception !== 'none'
+        ? [...state.previousMisconceptions, aiResult.misconception]
+        : state.previousMisconceptions;
+
     const updatedState: InternalRunState = {
       ...state,
       turnCount: nextTurn,
-      clarificationUsed: true,
+      hintCount: nextHintCount,
+      revealedTraceStep: nextTraceStep,
+      previousMisconceptions: updatedMisconceptions,
       lastProcessedSubmissionId: submissionId,
       conversationHistory: [
         ...state.conversationHistory,
         { role: 'learner', message: trimmedMessage, turn: nextTurn },
         {
           role: 'tutor',
-          message: aiResult.tutor_message,
+          message: safeTutorMessage,
           turn: nextTurn,
-          responseType: 'clarification',
-          classification: 'clarification_needed',
+          responseType: 'hint',
+          classification: effectiveClassification,
+          misconception: aiResult.misconception,
         },
       ],
     };
@@ -342,101 +530,50 @@ export async function handleEvaluate(
       runToken: signRunToken(updatedState),
       runState: toPublicRunState(updatedState),
       tutorResponse: {
-        classification: 'clarification_needed',
+        classification: effectiveClassification,
         reasoningEvaluation: aiResult.reasoning_evaluation,
         misconception: aiResult.misconception,
-        responseType: 'clarification',
-        tutorMessage: aiResult.tutor_message,
+        responseType: 'hint',
+        tutorMessage: safeTutorMessage,
         understandingLabel: null,
         nextStep: null,
         isFallback: false,
       },
     };
-    recordRunProgress(updatedState.runId, updatedState.turnCount, false);
-    setCachedSubmission(updatedState.runId, submissionId, response);
+    await persistRunOutcome(store, updatedState, submissionId, response);
     return { status: 200, body: response };
+  } catch (err) {
+    if (err instanceof SessionStoreError) {
+      return makeError(
+        err.message,
+        'PROVIDER_ERROR',
+        err.code === 'STATE_STORE_UNAVAILABLE',
+      );
+    }
+    return makeError(
+      'Unexpected error while validating session state.',
+      'INTERNAL_ERROR',
+      true,
+    );
+  } finally {
+    if (lockAcquired) {
+      await store!.releaseLock(state.runId, lockToken).catch(() => undefined);
+    }
   }
-
-  // If AI returned clarification_needed on Turn 2/3 or after already used, coerce to incorrect
-  if (effectiveClassification === 'clarification_needed') {
-    effectiveClassification = 'incorrect';
-  }
-
-  // Turn 3 unsuccessful -> Reveal official worked solution + Getting Started
-  if (nextTurn >= 3) {
-    return finalizeSolutionReveal({
-      state,
-      submissionId,
-      learnerMessage: trimmedMessage,
-      nextTurn: 3,
-      classification: effectiveClassification,
-      reasoningEvaluation: aiResult.reasoning_evaluation,
-      misconception: aiResult.misconception,
-      nextStep: aiResult.next_step,
-      isFallback: false,
-    });
-  }
-
-  // Turn 1 or Turn 2 -> Provide progressive hint (respecting max 2 hints, or max 1 if clarificationUsed)
-  const maxHintsAllowed = state.clarificationUsed ? 1 : 2;
-  const nextHintCount = Math.min(maxHintsAllowed, state.hintCount + 1);
-  const nextTraceStep = nextHintCount === 1 ? 1 : 2;
-
-  const updatedMisconceptions =
-    aiResult.misconception && aiResult.misconception !== 'none'
-      ? [...state.previousMisconceptions, aiResult.misconception]
-      : state.previousMisconceptions;
-
-  const updatedState: InternalRunState = {
-    ...state,
-    turnCount: nextTurn,
-    hintCount: nextHintCount,
-    revealedTraceStep: nextTraceStep,
-    previousMisconceptions: updatedMisconceptions,
-    lastProcessedSubmissionId: submissionId,
-    conversationHistory: [
-      ...state.conversationHistory,
-      { role: 'learner', message: trimmedMessage, turn: nextTurn },
-      {
-        role: 'tutor',
-        message: aiResult.tutor_message,
-        turn: nextTurn,
-        responseType: 'hint',
-        classification: effectiveClassification,
-        misconception: aiResult.misconception,
-      },
-    ],
-  };
-
-  const response: EvaluateResponse = {
-    ok: true,
-    runToken: signRunToken(updatedState),
-    runState: toPublicRunState(updatedState),
-    tutorResponse: {
-      classification: effectiveClassification,
-      reasoningEvaluation: aiResult.reasoning_evaluation,
-      misconception: aiResult.misconception,
-      responseType: 'hint',
-      tutorMessage: aiResult.tutor_message,
-      understandingLabel: null,
-      nextStep: null,
-      isFallback: false,
-    },
-  };
-  recordRunProgress(updatedState.runId, updatedState.turnCount, false);
-  setCachedSubmission(updatedState.runId, submissionId, response);
-  return { status: 200, body: response };
 }
 
-function finalizeDeterministicTurn(params: {
-  state: InternalRunState;
-  submissionId: string;
-  learnerMessage: string;
-  nextTurn: number;
-  classification: 'off_topic' | 'injection';
-  misconception: string;
-  redirectMessage: string;
-}): { status: number; body: EvaluateResponse } {
+async function finalizeDeterministicTurn(
+  store: SessionStore,
+  params: {
+    state: InternalRunState;
+    submissionId: string;
+    learnerMessage: string;
+    nextTurn: number;
+    classification: 'off_topic' | 'injection';
+    misconception: string;
+    redirectMessage: string;
+  },
+): Promise<{ status: number; body: EvaluateResponse }> {
   const {
     state,
     submissionId,
@@ -448,7 +585,7 @@ function finalizeDeterministicTurn(params: {
   } = params;
 
   if (nextTurn >= 3) {
-    return finalizeSolutionReveal({
+    return finalizeSolutionReveal(store, {
       state,
       submissionId,
       learnerMessage,
@@ -493,22 +630,24 @@ function finalizeDeterministicTurn(params: {
       isFallback: false,
     },
   };
-  recordRunProgress(updatedState.runId, updatedState.turnCount, false);
-  setCachedSubmission(updatedState.runId, submissionId, response);
+  await persistRunOutcome(store, updatedState, submissionId, response);
   return { status: 200, body: response };
 }
 
-function finalizeSolutionReveal(params: {
-  state: InternalRunState;
-  submissionId: string;
-  learnerMessage: string;
-  nextTurn: number;
-  classification: Classification;
-  reasoningEvaluation: ReasoningEvaluation;
-  misconception: string;
-  nextStep: string | null;
-  isFallback: boolean;
-}): { status: number; body: EvaluateResponse } {
+async function finalizeSolutionReveal(
+  store: SessionStore,
+  params: {
+    state: InternalRunState;
+    submissionId: string;
+    learnerMessage: string;
+    nextTurn: number;
+    classification: Classification;
+    reasoningEvaluation: ReasoningEvaluation;
+    misconception: string;
+    nextStep: string | null;
+    isFallback: boolean;
+  },
+): Promise<{ status: number; body: EvaluateResponse }> {
   const {
     state,
     submissionId,
@@ -570,15 +709,17 @@ function finalizeSolutionReveal(params: {
       isFallback: isFallback,
     },
   };
-  recordRunProgress(updatedState.runId, updatedState.turnCount, true);
-  setCachedSubmission(updatedState.runId, submissionId, response);
+  await persistRunOutcome(store, updatedState, submissionId, response);
   return { status: 200, body: response };
 }
 
-export function handleSolutionReveal(input: {
-  runToken?: string | null;
-  submissionId: string;
-}): { status: number; body: EvaluateResponse | ErrorResponse } {
+export async function handleSolutionReveal(
+  input: {
+    runToken?: string | null;
+    submissionId: string;
+  },
+  sessionStoreOverride?: SessionStore,
+): Promise<{ status: number; body: EvaluateResponse | ErrorResponse }> {
   if (!input.submissionId || typeof input.submissionId !== 'string' || !input.submissionId.trim()) {
     return makeError('submissionId is required.', 'INVALID_REQUEST', false);
   }
@@ -595,41 +736,92 @@ export function handleSolutionReveal(input: {
   }
 
   const submissionId = input.submissionId.trim();
+  const lockToken = crypto.randomUUID();
+  let store: SessionStore;
+  let lockAcquired = false;
 
-  if (state.lastProcessedSubmissionId === submissionId) {
-    const cached = getCachedSubmission(state.runId, submissionId);
+  try {
+    store = sessionStoreOverride ?? getSessionStore();
+    lockAcquired = await store.acquireLock(state.runId, lockToken, 15000);
+    if (!lockAcquired) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'Another request for this session is already in progress. Please retry.',
+          code: 'INVALID_REQUEST',
+          retryable: true,
+        },
+      };
+    }
+
+    const cached = await store.getIdempotency(state.runId, submissionId);
     if (cached) {
       return { status: 200, body: cached };
     }
+
+    if (state.lastProcessedSubmissionId === submissionId) {
+      return makeError(
+        'Duplicate solution request detected.',
+        'INVALID_REQUEST',
+        false,
+      );
+    }
+
+    const progress = await store.getProgress(state.runId);
+    if (progress) {
+      if (progress.completed) {
+        return makeError(
+          'This tutoring run is already completed. Start a new run to try again.',
+          'RUN_COMPLETED',
+          false,
+        );
+      }
+      if (state.turnCount < progress.turnCount) {
+        return makeError('Stale or replayed runToken.', 'INVALID_RUN_TOKEN', false);
+      }
+    }
+
+    if (state.runStatus === 'completed' || state.turnCount >= 3) {
+      return makeError(
+        'This tutoring run is already completed. Start a new run to try again.',
+        'RUN_COMPLETED',
+        false,
+      );
+    }
+
+    const nextTurn = Math.min(3, state.turnCount + 1);
+    const lastMisconception =
+      state.previousMisconceptions[state.previousMisconceptions.length - 1] ||
+      'Requested official worked solution';
+
+    return await finalizeSolutionReveal(store, {
+      state,
+      submissionId,
+      learnerMessage: '[Clicked Show Solution]',
+      nextTurn,
+      classification: 'show_solution',
+      reasoningEvaluation: DEFAULT_REASONING_NA,
+      misconception: lastMisconception,
+      nextStep: null,
+      isFallback: false,
+    });
+  } catch (err) {
+    if (err instanceof SessionStoreError) {
+      return makeError(
+        err.message,
+        'PROVIDER_ERROR',
+        err.code === 'STATE_STORE_UNAVAILABLE',
+      );
+    }
     return makeError(
-      'Duplicate solution request detected.',
-      'INVALID_REQUEST',
-      false,
+      'Unexpected error while validating session state.',
+      'INTERNAL_ERROR',
+      true,
     );
+  } finally {
+    if (lockAcquired) {
+      await store!.releaseLock(state.runId, lockToken).catch(() => undefined);
+    }
   }
-
-  if (state.runStatus === 'completed' || state.turnCount >= 3) {
-    return makeError(
-      'This tutoring run is already completed. Start a new run to try again.',
-      'RUN_COMPLETED',
-      false,
-    );
-  }
-
-  const nextTurn = Math.min(3, state.turnCount + 1);
-  const lastMisconception =
-    state.previousMisconceptions[state.previousMisconceptions.length - 1] ||
-    'Requested official worked solution';
-
-  return finalizeSolutionReveal({
-    state,
-    submissionId,
-    learnerMessage: '[Clicked Show Solution]',
-    nextTurn,
-    classification: 'show_solution',
-    reasoningEvaluation: DEFAULT_REASONING_NA,
-    misconception: lastMisconception,
-    nextStep: null,
-    isFallback: false,
-  });
 }
