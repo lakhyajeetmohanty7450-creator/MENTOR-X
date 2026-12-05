@@ -25,6 +25,66 @@ export type UnderstandingLabel =
   | 'Developing'
   | 'Getting Started';
 
+export type SolutionLanguage = 'python' | 'java' | 'cpp' | 'c' | 'javascript';
+
+export interface SolutionTemplate {
+  language: SolutionLanguage;
+  label: string;
+  code: string;
+  explanation: string;
+  timeComplexity: 'O(log n)';
+  spaceComplexity: 'O(1)';
+}
+
+export type AssessmentPhase = 'pre' | 'post';
+
+export type LearningObjectiveId =
+  | 'initial_boundaries'
+  | 'mid_calculation'
+  | 'comparison_logic'
+  | 'boundary_updates'
+  | 'final_index'
+  | 'sorted_rationale';
+
+export interface AssessmentQuestionPublic {
+  id: LearningObjectiveId;
+  objectiveLabel: string;
+  prompt: string;
+  options: { id: string; text: string }[];
+}
+
+export interface AssessmentSubmission {
+  phase: AssessmentPhase;
+  answers: Partial<Record<LearningObjectiveId, string>>;
+  durationSeconds?: number | null;
+}
+
+export interface SessionEvaluationContext {
+  hintsUsed: number;
+  misconceptionsDetected: number;
+  misconceptionsCorrected: number;
+  sessionCompleted: boolean;
+}
+
+export interface LearningEvaluationResult {
+  phase: AssessmentPhase;
+  score: number;
+  totalObjectives: 6;
+  answeredCount: number;
+  complete: boolean;
+  objectiveResults: Record<LearningObjectiveId, boolean>;
+  preScore?: number;
+  postScore?: number;
+  learningGain?: number | null;
+  normalizedGain?: number | null;
+  hintsUsed: number;
+  misconceptionsDetected: number;
+  misconceptionsCorrected: number;
+  sessionCompleted: boolean;
+  completionTimeSeconds: number | null;
+  privacyNotice: string;
+}
+
 export interface TutorAIOutput {
   classification: Classification;
   reasoning_evaluation: ReasoningEvaluation;
@@ -46,7 +106,16 @@ export interface ConversationTurn {
 
 export type RunStatus = 'active' | 'completed';
 
+export type PracticeMode = 'official' | 'custom';
+
+export interface CustomExerciseState {
+  array: number[];
+  target: number;
+}
+
 export interface PublicRunState {
+  mode: PracticeMode;
+  customExercise?: CustomExerciseState;
   runId: string;
   turnCount: number;
   maxTurns: 3;
@@ -58,7 +127,7 @@ export interface PublicRunState {
   understandingLabel: UnderstandingLabel | null;
   nextStep: string | null;
   evidenceSummary: string | null;
-  revealedTraceStep: 0 | 1 | 2 | 3;
+  revealedTraceStep: number;
   conversationHistory: ConversationTurn[];
   previousMisconceptions: string[];
 }
@@ -78,6 +147,7 @@ export interface EvaluateResponse {
     isFallback: boolean;
     fallbackReason?: string;
   };
+  solutionTemplates?: SolutionTemplate[];
 }
 
 export interface ErrorResponse {

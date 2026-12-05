@@ -38,8 +38,27 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   const payload = body as Record<string, unknown>;
+  const customInputRaw =
+    payload.customExerciseInput && typeof payload.customExerciseInput === 'object'
+      ? (payload.customExerciseInput as Record<string, unknown>)
+      : undefined;
+
   try {
     const result = await handleEvaluate({
+      mode: payload.mode === 'custom' ? 'custom' : 'official',
+      customExerciseInput: customInputRaw
+        ? {
+            arrayInput:
+              typeof customInputRaw.arrayInput === 'string'
+                ? customInputRaw.arrayInput
+                : '',
+            targetInput:
+              typeof customInputRaw.targetInput === 'string' ||
+              typeof customInputRaw.targetInput === 'number'
+                ? customInputRaw.targetInput
+                : '',
+          }
+        : undefined,
       runToken: typeof payload.runToken === 'string' ? payload.runToken : null,
       submissionId: typeof payload.submissionId === 'string' ? payload.submissionId : '',
       learnerMessage: typeof payload.learnerMessage === 'string' ? payload.learnerMessage : '',

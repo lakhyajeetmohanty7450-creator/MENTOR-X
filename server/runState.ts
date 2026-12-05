@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import type {
   ConversationTurn,
-  EvaluateResponse,
+  CustomExerciseState,
+  PracticeMode,
   PublicRunState,
   UnderstandingLabel,
 } from '../shared/types.js';
@@ -28,7 +29,14 @@ const ConversationTurnSchema = z.object({
   misconception: z.string().optional(),
 });
 
+const CustomExerciseSchema = z.object({
+  array: z.array(z.number().int()).min(1).max(30),
+  target: z.number().int(),
+});
+
 const InternalRunStateSchema = z.object({
+  mode: z.enum(['official', 'custom']).default('official'),
+  customExercise: CustomExerciseSchema.optional(),
   runId: z.string().min(1),
   turnCount: z.number().int().min(0).max(3),
   hintCount: z.number().int().min(0).max(2),
@@ -40,7 +48,7 @@ const InternalRunStateSchema = z.object({
     .nullable(),
   nextStep: z.string().nullable(),
   evidenceSummary: z.string().nullable(),
-  revealedTraceStep: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+  revealedTraceStep: z.number().int().min(0).max(10),
   conversationHistory: z.array(ConversationTurnSchema),
   previousMisconceptions: z.array(z.string()),
   lastProcessedSubmissionId: z.string().nullable(),
@@ -48,6 +56,8 @@ const InternalRunStateSchema = z.object({
 });
 
 export interface InternalRunState {
+  mode: PracticeMode;
+  customExercise?: CustomExerciseState;
   runId: string;
   turnCount: number;
   hintCount: number;
@@ -57,7 +67,7 @@ export interface InternalRunState {
   understandingLabel: UnderstandingLabel | null;
   nextStep: string | null;
   evidenceSummary: string | null;
-  revealedTraceStep: 0 | 1 | 2 | 3;
+  revealedTraceStep: number;
   conversationHistory: ConversationTurn[];
   previousMisconceptions: string[];
   lastProcessedSubmissionId: string | null;
@@ -78,9 +88,17 @@ function getSigningSecret(): string {
   return 'mentor-x-local-dev-secret-do-not-use-in-prod';
 }
 
-export function createInitialRunState(runId?: string): InternalRunState {
+export function createInitialRunState(
+  runId?: string,
+  mode: PracticeMode = 'official',
+  customExercise?: CustomExerciseState,
+): InternalRunState {
+  const defaultId =
+    mode === 'custom' ? `custom_${crypto.randomUUID()}` : crypto.randomUUID();
   return {
-    runId: runId && runId.trim().length > 0 ? runId.trim() : crypto.randomUUID(),
+    mode,
+    ...(customExercise ? { customExercise } : {}),
+    runId: runId && runId.trim().length > 0 ? runId.trim() : defaultId,
     turnCount: 0,
     hintCount: 0,
     clarificationUsed: false,
@@ -143,6 +161,8 @@ export function verifyRunToken(token: string): InternalRunState | null {
 
 export function toPublicRunState(state: InternalRunState): PublicRunState {
   return {
+    mode: state.mode,
+    ...(state.customExercise ? { customExercise: state.customExercise } : {}),
     runId: state.runId,
     turnCount: state.turnCount,
     maxTurns: 3,
@@ -158,26 +178,4 @@ export function toPublicRunState(state: InternalRunState): PublicRunState {
     conversationHistory: state.conversationHistory,
     previousMisconceptions: state.previousMisconceptions,
   };
-}
-
-// In-memory short-lived idempotency cache for duplicate submissionIds within the same instance
-const idempotencyCache = new Map<string, EvaluateResponse>();
-
-export function getCachedSubmission(
-  runId: string,
-  submissionId: string,
-): EvaluateResponse | undefined {
-  return idempotencyCache.get(`${runId}:${submissionId}`);
-}
-
-export function setCachedSubmission(
-  runId: string,
-  submissionId: string,
-  response: EvaluateResponse,
-): void {
-  if (idempotencyCache.size > 500) {
-    const firstKey = idempotencyCache.keys().next().value;
-    if (firstKey) idempotencyCache.delete(firstKey);
-  }
-  idempotencyCache.set(`${runId}:${submissionId}`, response);
 }

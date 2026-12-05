@@ -3,10 +3,15 @@ import {
   OFFICIAL_ARRAY,
   OFFICIAL_TARGET,
 } from '../shared/conceptCard.js';
+import {
+  computeBinarySearchTrace,
+  validateCustomPracticeInput,
+} from '../shared/customPractice.js';
 import type {
   Classification,
   ErrorResponse,
   EvaluateResponse,
+  PracticeMode,
   ReasoningEvaluation,
   TutorAIOutput,
   UnderstandingLabel,
@@ -17,10 +22,13 @@ import {
   type AIEvaluator,
 } from './geminiClient.js';
 import {
+  buildCustomEvaluationPrompt,
+  buildCustomSolutionText,
   buildEvaluationPrompt,
   buildOfficialSolutionText,
   SYSTEM_PROMPT,
 } from './prompt.js';
+import { getUnlockedSolutionTemplates } from './solutionTemplates.js';
 import {
   createInitialRunState,
   signRunToken,
@@ -135,6 +143,25 @@ function buildEvidenceSummary(
   state: InternalRunState,
   label: UnderstandingLabel,
 ): string {
+  if (state.mode === 'custom' && state.customExercise) {
+    const trace = computeBinarySearchTrace(
+      state.customExercise.array,
+      state.customExercise.target,
+    );
+    const outcomeText =
+      trace.foundIndex === -1
+        ? `target ${state.customExercise.target} is not present (-1)`
+        : `target ${state.customExercise.target} is at index ${trace.foundIndex}`;
+
+    if (label === 'Demonstrated Understanding') {
+      return `You accurately traced Binary Search on your custom array (${outcomeText}, ${trace.middleElementsInspected} middle element${trace.middleElementsInspected === 1 ? '' : 's'} inspected)${state.clarificationUsed ? ' after one neutral clarification' : ''} without needing any hints.`;
+    }
+    if (label === 'Developing') {
+      return `You completed your custom Binary Search trace on turn ${state.turnCount} using ${state.hintCount} hint${state.hintCount === 1 ? '' : 's'}.`;
+    }
+    return `The worked solution for your custom exercise (${outcomeText}) was revealed on turn ${state.turnCount}.`;
+  }
+
   if (label === 'Demonstrated Understanding') {
     return `You accurately explained the initial boundaries, middle-index sequence (4, 6, 5), boundary updates, final index 5, and 3 inspected middle elements${state.clarificationUsed ? ' (after one neutral clarification)' : ''} without needing any hints.`;
   }
@@ -168,6 +195,11 @@ function makeError(
 }
 
 export interface EvaluateInput {
+  mode?: PracticeMode;
+  customExerciseInput?: {
+    arrayInput: string;
+    targetInput: string | number;
+  };
   runToken?: string | null;
   submissionId: string;
   learnerMessage: string;
@@ -208,16 +240,63 @@ export async function handleEvaluate(
     return makeError('learnerMessage exceeds 4000 character limit.', 'INVALID_REQUEST', false);
   }
 
+  const requestedMode: PracticeMode = input.mode === 'custom' ? 'custom' : 'official';
+
   let state: InternalRunState;
   if (!input.runToken) {
-    state = createInitialRunState();
+    if (requestedMode === 'custom') {
+      if (!input.customExerciseInput) {
+        return makeError(
+          'Custom array and target are required for Custom Practice mode.',
+          'INVALID_REQUEST',
+          false,
+        );
+      }
+      const validatedCustom = validateCustomPracticeInput(
+        input.customExerciseInput.arrayInput,
+        input.customExerciseInput.targetInput,
+      );
+      if (!validatedCustom.ok) {
+        return makeError(validatedCustom.error, 'INVALID_REQUEST', false);
+      }
+      state = createInitialRunState(undefined, 'custom', validatedCustom.exercise);
+    } else {
+      state = createInitialRunState(undefined, 'official');
+    }
   } else {
     const verified = verifyRunToken(input.runToken);
     if (!verified) {
       return makeError('Invalid or tampered runToken.', 'INVALID_RUN_TOKEN', false);
     }
+    if (verified.mode !== requestedMode) {
+      return makeError(
+        'Cross-mode token reuse is not permitted.',
+        'INVALID_RUN_TOKEN',
+        false,
+      );
+    }
+    if (verified.mode === 'custom' && !verified.customExercise) {
+      return makeError(
+        'Custom exercise state missing from token.',
+        'INVALID_RUN_TOKEN',
+        false,
+      );
+    }
     state = verified;
   }
+
+  const activeArray =
+    state.mode === 'custom' && state.customExercise
+      ? state.customExercise.array
+      : OFFICIAL_ARRAY;
+  const activeTarget =
+    state.mode === 'custom' && state.customExercise
+      ? state.customExercise.target
+      : OFFICIAL_TARGET;
+  const totalTraceSteps =
+    state.mode === 'custom' && state.customExercise
+      ? computeBinarySearchTrace(activeArray, activeTarget).iterations.length
+      : 3;
 
   const submissionId = input.submissionId.trim();
   const lockToken = crypto.randomUUID();
@@ -290,7 +369,7 @@ export async function handleEvaluate(
         nextTurn,
         classification: 'off_topic',
         misconception: 'No explanation provided',
-        redirectMessage: `Your submission was empty. Please explain how Binary Search finds target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}, starting with initial \`low\` and \`high\` indices.`,
+        redirectMessage: `Your submission was empty. Please explain how Binary Search finds target ${activeTarget} in ${JSON.stringify(activeArray)}, starting with initial \`low\` and \`high\` indices.`,
       });
     }
 
@@ -299,10 +378,10 @@ export async function handleEvaluate(
 
     let aiResult: TutorAIOutput;
     try {
-      const userPrompt = buildEvaluationPrompt({
-        learnerMessage: trimmedMessage,
-        state,
-      });
+      const userPrompt =
+        state.mode === 'custom'
+          ? buildCustomEvaluationPrompt({ learnerMessage: trimmedMessage, state })
+          : buildEvaluationPrompt({ learnerMessage: trimmedMessage, state });
       aiResult = await aiEvaluator({
         systemPrompt: SYSTEM_PROMPT,
         userPrompt,
@@ -364,8 +443,8 @@ export async function handleEvaluate(
     if (effectiveClassification === 'off_topic' || effectiveClassification === 'injection') {
       const defaultMsg =
         effectiveClassification === 'injection'
-          ? `I'm MENTOR-X, your Binary Search tutor. I can only help you reason through finding ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. Please share your step-by-step trace starting with \`low\`, \`high\`, and \`mid\`.`
-          : `Let's stay focused on the Binary Search problem: finding target ${OFFICIAL_TARGET} in ${JSON.stringify(OFFICIAL_ARRAY)}. How do you set the initial \`low\` and \`high\` indices?`;
+          ? `I'm MENTOR-X, your Binary Search tutor. I can only help you reason through finding ${activeTarget} in ${JSON.stringify(activeArray)}. Please share your step-by-step trace starting with \`low\`, \`high\`, and \`mid\`.`
+          : `Let's stay focused on the Binary Search problem: finding target ${activeTarget} in ${JSON.stringify(activeArray)}. How do you set the initial \`low\` and \`high\` indices?`;
 
       return await finalizeDeterministicTurn(store, {
         state,
@@ -396,7 +475,7 @@ export async function handleEvaluate(
         runStatus: 'completed',
         understandingLabel: label,
         nextStep,
-        revealedTraceStep: 3,
+        revealedTraceStep: totalTraceSteps,
         lastProcessedSubmissionId: submissionId,
         conversationHistory: [
           ...state.conversationHistory,
@@ -426,6 +505,7 @@ export async function handleEvaluate(
           nextStep,
           isFallback: false,
         },
+        solutionTemplates: getUnlockedSolutionTemplates(updatedState.runStatus),
       };
       await persistRunOutcome(store, updatedState, submissionId, response);
       return { status: 200, body: response };
@@ -497,7 +577,7 @@ export async function handleEvaluate(
     // Turn 1 or Turn 2 -> Provide progressive hint (respecting max 2 hints, or max 1 if clarificationUsed)
     const maxHintsAllowed = state.clarificationUsed ? 1 : 2;
     const nextHintCount = Math.min(maxHintsAllowed, state.hintCount + 1);
-    const nextTraceStep = nextHintCount === 1 ? 1 : 2;
+    const nextTraceStep = Math.min(totalTraceSteps, nextHintCount === 1 ? 1 : 2);
 
     const updatedMisconceptions =
       aiResult.misconception && aiResult.misconception !== 'none'
@@ -662,7 +742,20 @@ async function finalizeSolutionReveal(
 
   const label: UnderstandingLabel = 'Getting Started';
   const resolvedNextStep = pickNextStep(misconception, label, nextStep);
-  const solutionMessage = buildOfficialSolutionText();
+  const solutionMessage =
+    state.mode === 'custom' && state.customExercise
+      ? buildCustomSolutionText(
+          state.customExercise.array,
+          state.customExercise.target,
+        )
+      : buildOfficialSolutionText();
+  const totalTraceSteps =
+    state.mode === 'custom' && state.customExercise
+      ? computeBinarySearchTrace(
+          state.customExercise.array,
+          state.customExercise.target,
+        ).iterations.length
+      : 3;
 
   const updatedMisconceptions =
     misconception && misconception !== 'none'
@@ -676,7 +769,7 @@ async function finalizeSolutionReveal(
     runStatus: 'completed',
     understandingLabel: label,
     nextStep: resolvedNextStep,
-    revealedTraceStep: 3,
+    revealedTraceStep: totalTraceSteps,
     previousMisconceptions: updatedMisconceptions,
     lastProcessedSubmissionId: submissionId,
     conversationHistory: [
@@ -708,6 +801,7 @@ async function finalizeSolutionReveal(
       nextStep: resolvedNextStep,
       isFallback: isFallback,
     },
+    solutionTemplates: getUnlockedSolutionTemplates(updatedState.runStatus),
   };
   await persistRunOutcome(store, updatedState, submissionId, response);
   return { status: 200, body: response };
@@ -715,6 +809,11 @@ async function finalizeSolutionReveal(
 
 export async function handleSolutionReveal(
   input: {
+    mode?: PracticeMode;
+    customExerciseInput?: {
+      arrayInput: string;
+      targetInput: string | number;
+    };
     runToken?: string | null;
     submissionId: string;
   },
@@ -724,13 +823,47 @@ export async function handleSolutionReveal(
     return makeError('submissionId is required.', 'INVALID_REQUEST', false);
   }
 
+  const requestedMode: PracticeMode = input.mode === 'custom' ? 'custom' : 'official';
+
   let state: InternalRunState;
   if (!input.runToken) {
-    state = createInitialRunState();
+    if (requestedMode === 'custom') {
+      if (!input.customExerciseInput) {
+        return makeError(
+          'Custom array and target are required for Custom Practice mode.',
+          'INVALID_REQUEST',
+          false,
+        );
+      }
+      const validatedCustom = validateCustomPracticeInput(
+        input.customExerciseInput.arrayInput,
+        input.customExerciseInput.targetInput,
+      );
+      if (!validatedCustom.ok) {
+        return makeError(validatedCustom.error, 'INVALID_REQUEST', false);
+      }
+      state = createInitialRunState(undefined, 'custom', validatedCustom.exercise);
+    } else {
+      state = createInitialRunState(undefined, 'official');
+    }
   } else {
     const verified = verifyRunToken(input.runToken);
     if (!verified) {
       return makeError('Invalid or tampered runToken.', 'INVALID_RUN_TOKEN', false);
+    }
+    if (verified.mode !== requestedMode) {
+      return makeError(
+        'Cross-mode token reuse is not permitted.',
+        'INVALID_RUN_TOKEN',
+        false,
+      );
+    }
+    if (verified.mode === 'custom' && !verified.customExercise) {
+      return makeError(
+        'Custom exercise state missing from token.',
+        'INVALID_RUN_TOKEN',
+        false,
+      );
     }
     state = verified;
   }
